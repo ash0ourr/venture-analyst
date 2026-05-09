@@ -1,11 +1,11 @@
-# Python
+# Python environment
 __pycache__/
 *.py[cod]
 .venv/
 venv/
 env/
 
-# Environment Variables (NEVER UPLOAD THIS)
+# Secure files
 .env
 
 # Databases
