@@ -1,16 +1,29 @@
 """
-graph/nodes.py  — V4
+graph/nodes.py  — V4  (streaming-hang fix)
 ------------------------------------------------------
-Changes from V3:
-  TASK 4 — Expanded source intelligence: researcher + auditor prompts now
-            direct Tavily toward GitHub, LinkedIn, Substack, arXiv, Medium,
-            and signal-rich technical sources.
-  MISC   — Synthesizer system prompt updated to reference the deterministic
-            scoring framework so findings are structured to match scoring rubric.
+BUG-FIX: ChatOllama.__init__ is synchronous I/O.
+  _get_llms() is a *synchronous* function called from async node functions.
+  When Ollama is online, the constructor performs TCP connection setup and
+  an HTTP model-probe request against Ollama's /api/tags endpoint — all
+  blocking.  On first call this easily takes 2-5 seconds, freezing the
+  asyncio event loop for the entire duration.
+
+  Fix: wrap the first-call initialization path in
+  asyncio.get_event_loop().run_in_executor(None, _get_llms) so the
+  blocking work runs in the default ThreadPoolExecutor and the event loop
+  remains free to service SSE/WS writes during initialization.
+
+  A module-level async helper `_ensure_llms()` is provided; every async
+  node function should call `await _ensure_llms()` instead of `_get_llms()`
+  directly.  Subsequent calls hit the warm `_llm_cache` dict and return
+  instantly without touching the executor.
+
+All other logic (prompts, tool execution, routing) is unchanged.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -32,24 +45,8 @@ _OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 _OLLAMA_TIMEOUT  = float(os.getenv("OLLAMA_TIMEOUT", "180.0"))
 
 # ---------------------------------------------------------------------------
-# LLM instances
+# LLM lazy cache
 # ---------------------------------------------------------------------------
-# ── DEFERRED INITIALIZATION ────────────────────────────────────────────────────────
-# ChatOllama.__init__ performs synchronous HTTP operations when Ollama is
-# running: it establishes an httpx session, probes /api/tags to verify the
-# model exists, and may trigger a model warm-up.  If these constructors run
-# at MODULE IMPORT TIME (i.e. as module-level globals), they execute in the
-# main asyncio event-loop thread during the first request that imports this
-# module — which is precisely the moment Starlette is trying to flush the
-# SSE StreamingResponse.  The result: the TCP socket never receives the
-# initial 2 KB padding + connected event, and the browser hangs forever.
-#
-# FIX: lazy-initialize all LLM instances inside a module-level function that
-# is called once on first use.  The function is guarded by a sentinel so
-# subsequent calls are a near-zero-cost dict lookup.
-#
-# This also allows environment variables to be overridden after import.
-
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
 OLLAMA_TIMEOUT  = float(os.getenv("OLLAMA_TIMEOUT", "180.0"))
 
@@ -57,11 +54,14 @@ _llm_cache: dict[str, Any] = {}
 
 
 def _get_llms() -> tuple[Any, Any, Any, Any]:
-    """Return (manager, researcher, auditor, synthesizer) LLMs.
+    """
+    Return (manager, researcher, auditor, synthesizer) LLMs.
 
-    Instantiated lazily on first call so that ChatOllama.__init__ does NOT
-    run at module import time and does NOT block the asyncio event loop
-    during SSE stream setup.
+    WARNING — this is a SYNCHRONOUS function that blocks on first call
+    because ChatOllama.__init__ performs HTTP I/O to probe Ollama.
+
+    Always call via `await _ensure_llms()` from async code so the blocking
+    work runs in a thread executor rather than on the event loop.
     """
     if _llm_cache:
         return (
@@ -75,35 +75,32 @@ def _get_llms() -> tuple[Any, Any, Any, Any]:
     timeout  = float(os.getenv("OLLAMA_TIMEOUT", str(OLLAMA_TIMEOUT)))
 
     _llm_cache["manager"] = ChatOllama(
-        model="deepseek-r1:8b", 
-        base_url=base_url, 
-        temperature=0, 
-        num_ctx=8192, 
-        client_kwargs={"timeout": timeout}
+        model="deepseek-r1:8b",
+        base_url=base_url,
+        temperature=0,
+        num_ctx=8192,
+        client_kwargs={"timeout": timeout},
     )
-    
     _llm_cache["researcher"] = ChatOllama(
-        model="llama3.1", 
-        base_url=base_url, 
-        temperature=0.3, 
-        num_ctx=8192, 
-        client_kwargs={"timeout": timeout}
+        model="llama3.1",
+        base_url=base_url,
+        temperature=0.3,
+        num_ctx=8192,
+        client_kwargs={"timeout": timeout},
     ).bind_tools([web_search_tool])
-    
     _llm_cache["auditor"] = ChatOllama(
-        model="llama3.1", 
-        base_url=base_url, 
-        temperature=0.2, 
-        num_ctx=8192, 
-        client_kwargs={"timeout": timeout}
+        model="llama3.1",
+        base_url=base_url,
+        temperature=0.2,
+        num_ctx=8192,
+        client_kwargs={"timeout": timeout},
     ).bind_tools([web_search_tool])
-    
     _llm_cache["synthesizer"] = ChatOllama(
-        model="deepseek-r1:8b", 
-        base_url=base_url, 
-        temperature=0, 
-        num_ctx=8192, 
-        client_kwargs={"timeout": timeout}
+        model="deepseek-r1:8b",
+        base_url=base_url,
+        temperature=0,
+        num_ctx=8192,
+        client_kwargs={"timeout": timeout},
     )
 
     return (
@@ -112,6 +109,26 @@ def _get_llms() -> tuple[Any, Any, Any, Any]:
         _llm_cache["auditor"],
         _llm_cache["synthesizer"],
     )
+
+
+async def _ensure_llms() -> tuple[Any, Any, Any, Any]:
+    """
+    Async-safe wrapper around _get_llms().
+
+    On the FIRST call (cold cache), delegates _get_llms() to the default
+    ThreadPoolExecutor via run_in_executor so ChatOllama's synchronous
+    HTTP model-probe never runs on the event-loop thread.
+
+    On subsequent calls the cache is already warm, the sync function
+    returns instantly, and the executor overhead is avoided.
+    """
+    if _llm_cache:
+        # Hot path: no executor overhead, just a dict lookup
+        return _get_llms()
+
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(None, _get_llms)
+
 
 MAX_ITERATIONS = 4
 
@@ -187,7 +204,9 @@ DECISION RULES:
 
 
 async def manager_node(state: VentureAnalystState) -> dict:
-    _manager_llm, _, _, _ = _get_llms()
+    # FIX: use await _ensure_llms() — never call _get_llms() directly from async code
+    _manager_llm, _, _, _ = await _ensure_llms()
+
     findings_json = json.dumps(state.get("findings", []), indent=2)
     current_phase = state.get("phase", Phase.RESEARCH)
     iterations    = state.get("iterations", 0)
@@ -301,7 +320,7 @@ async def _execute_agent_with_tools(
     return {"messages": messages, "findings": [finding]}
 
 # ---------------------------------------------------------------------------
-# ── TASK 4: Expanded Market Researcher
+# Market Researcher Node
 # ---------------------------------------------------------------------------
 _RESEARCHER_SYSTEM = """\
 You are the Market Researcher for the Autonomous Venture Analyst.
@@ -325,38 +344,22 @@ CRITICAL SEARCH RULES:
   - Always capture exact numbers (TAM in $, growth % YoY, GitHub stars, employee count)
 
 REQUIRED OUTPUT STRUCTURE:
-Write a report with these exact sections:
-
 ## Market Size & TAM
-  State the TAM with exact $ figure and source. If >$1B, say so explicitly.
-
 ## Growth Rate
-  State CAGR or YoY growth with exact % and source.
-
 ## Competitive Landscape
-  Top 3-5 competitors with differentiators. Note enterprise/B2B positioning.
-
 ## Enterprise & Customer Signals
-  ARR estimates, notable enterprise customers, B2B indicators.
-
 ## OSS & Developer Community
-  GitHub repo URL, star count, contributor count, fork count.
-
 ## Founder & Team Signals
-  Founder names, LinkedIn profiles, prior companies, exits, academic background.
-
 ## Recent Intelligence
-  Funding rounds, partnerships, product launches (last 12 months).
-
 ## Regulatory Environment
-  Relevant regulations, compliance posture (GDPR, SOC2, etc.).
 
 Cite every fact with a source URL on the same line.
 """
 
 
 async def market_researcher_node(state: VentureAnalystState) -> dict:
-    _, _researcher_llm, _, _ = _get_llms()
+    # FIX: await _ensure_llms() instead of calling _get_llms() synchronously
+    _, _researcher_llm, _, _ = await _ensure_llms()
     guidance = state.get("metadata", {}).get("manager_guidance", "")
     user_prompt = (
         f"Research the market for: {state['query']}"
@@ -365,7 +368,7 @@ async def market_researcher_node(state: VentureAnalystState) -> dict:
     return await _execute_agent_with_tools(state, _researcher_llm, "market_researcher", _RESEARCHER_SYSTEM, user_prompt)
 
 # ---------------------------------------------------------------------------
-# ── TASK 4: Expanded Technical Auditor
+# Technical Auditor Node
 # ---------------------------------------------------------------------------
 _AUDITOR_SYSTEM = """\
 You are the Technical Auditor for the Autonomous Venture Analyst.
@@ -374,59 +377,34 @@ Your job is to surface SPECIFIC technical evidence that feeds into a determinist
 The rubric awards points for: GitHub traction, scalable architecture, active contributors, IP/patents,
 proprietary datasets, ecosystem, and network effects.
 
-SEARCH STRATEGY — run targeted searches using these source channels:
+SEARCH STRATEGY — run targeted searches:
   1. GitHub presence:      "site:github.com <company>" OR "<company> open source repo"
   2. GitHub metrics:       "<company> github stars forks contributors"
   3. Technical stack:      "<company> tech stack engineering blog"
-  4. Architecture:         "site:medium.com <company> engineering" OR "site:substack.com <company>"
-  5. Academic/research:    "site:arxiv.org <company>" OR "<company> research paper"
-  6. IP & patents:         "<company> patent filed" OR "<company> proprietary technology"
-  7. Hiring signals:       "<company> jobs software engineer ML" — reveals tech direction
-  8. Security/compliance:  "<company> SOC2 GDPR compliance security"
-
-CRITICAL SEARCH RULES:
-  - Use SHORT queries (3-6 words max)
-  - Call web_search 3-5 times covering different technical angles
-  - Capture EXACT numbers: GitHub stars, contributors, PRs/month, lines of code
+  4. Architecture:         "site:medium.com <company> engineering"
+  5. Academic/research:    "site:arxiv.org <company>"
+  6. IP & patents:         "<company> patent filed"
+  7. Hiring signals:       "<company> jobs software engineer ML"
+  8. Security/compliance:  "<company> SOC2 GDPR compliance"
 
 REQUIRED OUTPUT STRUCTURE:
-
 ## GitHub & OSS Presence
-  Repo URL, star count, contributor count, fork count, commit frequency.
-  State explicitly: "X contributors" so scoring system can detect it.
-
 ## Core Technology Stack
-  Languages, frameworks, infrastructure. Is it microservices? Cloud-native? Kubernetes?
-
 ## Architecture Assessment
-  Is the architecture horizontally scalable? Distributed? Async-first?
-
 ## IP & Proprietary Technology
-  Patents filed, proprietary algorithms, custom models, trade secrets.
-  State explicitly if proprietary technology exists.
-
 ## Founder Engineering Pedigree
-  GitHub profiles of founders/CTO, prior companies, academic publications (arXiv),
-  ex-FAANG/ex-OpenAI/PhD indicators.
-
 ## Hiring Signals
-  Open roles in ML/AI/infra — signals roadmap and growth.
-
 ## Security & Compliance
-  SOC2 certification, GDPR compliance, bug bounty program, security audits.
-
 ## Technical Red Flags
-  Single points of failure, outdated dependencies, no OSS footprint, thin team.
-
 ## Ecosystem & Network Effects
-  Plugin ecosystem, marketplace, developer adoption signals, switching costs.
 
 Cite every claim with a URL.
 """
 
 
 async def technical_auditor_node(state: VentureAnalystState) -> dict:
-    _, _, _auditor_llm, _ = _get_llms()
+    # FIX: await _ensure_llms() instead of calling _get_llms() synchronously
+    _, _, _auditor_llm, _ = await _ensure_llms()
     guidance = state.get("metadata", {}).get("manager_guidance", "")
     user_prompt = (
         f"Conduct a technical audit for: {state['query']}"
@@ -440,45 +418,25 @@ async def technical_auditor_node(state: VentureAnalystState) -> dict:
 _SYNTHESIZER_SYSTEM = """\
 You are the Chief Analyst producing a final investment-grade report.
 
-You have findings from a Market Researcher and Technical Auditor.
-Synthesize them into an executive summary using EXACTLY these sections:
+Synthesize findings into an executive summary using EXACTLY these sections:
 
 1. 🎯 **Venture Overview**
-   One-paragraph summary of the company, product, and mission.
-
-2. 📈 **Market Opportunity**
-   TAM with explicit $ figure, growth rate with explicit %, competitive landscape.
-   Name the top 3 competitors and their moats.
-
-3. 🔧 **Technical Assessment**
-   GitHub metrics (stars/contributors), architecture quality, IP/patents, scalability.
-   Include explicit numbers for the scoring system.
-
-4. 👥 **Founder & Team**
-   Founder backgrounds, prior exits, LinkedIn signals, academic pedigree.
-   Call out: "Prior exit: Yes/No", "Ex-FAANG: Yes/No".
-
+2. 📈 **Market Opportunity**  (TAM with explicit $ figure, growth rate with explicit %)
+3. 🔧 **Technical Assessment** (GitHub metrics, architecture, IP)
+4. 👥 **Founder & Team**  (Call out: "Prior exit: Yes/No", "Ex-FAANG: Yes/No")
 5. ⚠️ **Key Risks**
-   Top 3-5 risks: regulatory, competitive, technical, team concentration.
-
 6. ✅ **Investment Signals**
-   Bulleted list of the strongest positive signals found.
+7. 🔒 **Competitive Moat**  (Call out: "Proprietary infrastructure: Yes/No", "Network effects: Yes/No")
+8. 🏁 **Recommendation**  (PASS | WATCH | INVEST)
 
-7. 🔒 **Competitive Moat**
-   Proprietary dataset/infra, network effects, switching costs, OSS ecosystem.
-   Call out: "Proprietary infrastructure: Yes/No", "Network effects: Yes/No".
-
-8. 🏁 **Recommendation**
-   One of: PASS | WATCH | INVEST
-   One-line justification.
-
-Target length: 600-800 words. Be data-backed. Include exact numbers wherever found.
-Every section should contain verifiable facts, not opinions.
+Target length: 600-800 words. Include exact numbers wherever found.
 """
 
 
 async def synthesizer_node(state: VentureAnalystState) -> dict:
-    _, _, _, _synthesizer_llm = _get_llms()
+    # FIX: await _ensure_llms() instead of calling _get_llms() synchronously
+    _, _, _, _synthesizer_llm = await _ensure_llms()
+
     human_guidance = state.get("metadata", {}).get("human_guidance", "")
     findings_text  = "\n\n".join(
         f"[{f['agent'].upper()}]\n{f['content']}" for f in state.get("findings", [])

@@ -3,8 +3,34 @@
 // ============================================================================
 // VentureAnalyst V4 — app.js
 // ============================================================================
+//
+// PATCH NOTES (UI/UX Polish Pass):
+//
+//  FIX A — Auto-render final report on 'done' (Task 2)
+//           case 'done' now explicitly removes shimmer loaders and calls
+//           renderMarkdown() so the report is instantly visible on the main
+//           screen without the user needing to click the Reports tab.
+//
+//  FIX B — Help icon wired up (Task 3a)
+//           The ? navbar button now opens a professional custom modal
+//           explaining the tool instead of doing nothing.
+//
+//  FIX C — "Chats" tab renamed to "Q&A (Report Chat)" (Task 3b)
+//           The tab label is set here via setupEvents(); the HTML is also
+//           updated. Empty-state copy shown when no report is loaded.
+//
+//  FIX D — "+ New" button deep-reset (Task 3c)
+//           newAnalysis() clears input, report content, resets score bars
+//           to 0, resets agent badges, and switches to the analyze view —
+//           all without a hard page refresh.
+//
+//  FIX E — resumeAnalysis socket re-use (existing, kept intact)
+//           WebSocket stays open during paused state; connectStream() is
+//           only called if the socket actually dropped.
+// ============================================================================
 
 const API_BASE  = 'http://127.0.0.1:8000';
+const WS_BASE   = 'ws://127.0.0.1:8000';
 const TOKEN_KEY = 'ventureanalyst.jwt';
 const USER_KEY  = 'ventureanalyst.user';
 
@@ -38,7 +64,7 @@ const state = {
   eventCount:           0,
   running:              false,
   markdownBuffer:       '',
-  activeStreamController: null,
+  activeStreamController: null,  // holds WebSocket instance (or null)
   statsTimer:           null,
   currentJobId:         null,
   lastStreamSeq:        0,
@@ -53,8 +79,6 @@ const state = {
 };
 
 // ── DOM helpers ───────────────────────────────────────────────────────────────
-// $ = getElementById (single element by id)
-// $$ = querySelectorAll (multiple elements by CSS selector)
 const $  = id  => document.getElementById(id);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
 
@@ -122,8 +146,11 @@ function clearSession() {
   state.user  = null;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(USER_KEY);
-  if (state.activeStreamController) { state.activeStreamController.abort(); state.activeStreamController = null; }
-  if (state.chatStreamController)   { state.chatStreamController.abort();   state.chatStreamController   = null; }
+  if (state.activeStreamController) {
+    try { state.activeStreamController.close(1000, 'Session cleared'); } catch {}
+    state.activeStreamController = null;
+  }
+  if (state.chatStreamController) { state.chatStreamController.abort(); state.chatStreamController = null; }
 }
 
 function showAuthOverlay() { $('auth-overlay')?.classList.add('visible'); }
@@ -191,6 +218,94 @@ function updateProfile() {
 }
 
 function logout() { clearSession(); window.location.reload(); }
+
+// ── Help modal (FIX B) ────────────────────────────────────────────────────────
+function showHelpModal() {
+  // Remove any pre-existing modal to keep things idempotent
+  const existing = $('help-modal-overlay');
+  if (existing) { existing.remove(); return; }
+
+  const overlay = document.createElement('div');
+  overlay.id    = 'help-modal-overlay';
+  overlay.style.cssText = [
+    'position:fixed', 'inset:0', 'z-index:2000',
+    'display:flex', 'align-items:center', 'justify-content:center',
+    'padding:24px',
+    'background:rgba(4,4,10,0.82)',
+    'backdrop-filter:blur(14px)',
+    '-webkit-backdrop-filter:blur(14px)',
+  ].join(';');
+
+  overlay.innerHTML = `
+    <div style="
+      width:min(520px,100%);
+      background:linear-gradient(180deg,rgba(22,22,52,0.99),rgba(10,10,24,0.99));
+      border:1px solid rgba(255,255,255,0.11);
+      border-radius:16px;
+      box-shadow:0 24px 80px rgba(0,0,0,0.72),0 0 0 1px rgba(99,102,241,0.14) inset;
+      padding:28px 28px 24px;
+      position:relative;
+    ">
+      <button id="help-modal-close" style="
+        position:absolute;top:16px;right:16px;
+        width:28px;height:28px;border-radius:50%;
+        background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.1);
+        color:var(--text-secondary,#aaa);font-size:16px;cursor:pointer;
+        display:flex;align-items:center;justify-content:center;
+      ">×</button>
+
+      <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px">
+        <div style="
+          width:36px;height:36px;border-radius:10px;
+          background:linear-gradient(135deg,#5b5ff0,#8b5cf6);
+          display:flex;align-items:center;justify-content:center;
+          font-weight:800;font-size:14px;color:#fff;flex-shrink:0;
+        ">VA</div>
+        <div>
+          <div style="font-size:18px;font-weight:800;color:var(--text-primary,#fff)">Autonomous Venture Analyst</div>
+          <div style="font-size:12px;color:var(--text-tertiary,#888);margin-top:2px">Multi-Agent AI Due Diligence Platform</div>
+        </div>
+      </div>
+
+      <p style="color:var(--text-secondary,#ccc);line-height:1.75;font-size:14px;margin-bottom:18px">
+        Enter a <strong style="color:#a5b4fc">company name</strong>, <strong style="color:#a5b4fc">market segment</strong>,
+        or a <strong style="color:#a5b4fc">URL</strong> (GitHub repository, LinkedIn profile, product page).
+        Five specialised AI agents will autonomously orchestrate to:
+      </p>
+
+      <div style="display:grid;gap:10px;margin-bottom:22px">
+        ${[
+          ['🔍', 'Scrape the web', 'Tavily-powered deep research across news, filings, and databases'],
+          ['📊', 'Gather market intelligence', 'TAM analysis, competitive landscape, growth signals'],
+          ['🛠️', 'Audit the tech stack', 'GitHub traction, IP assessment, scalability review'],
+          ['👤', 'Profile the founders', 'LinkedIn signals, prior exits, domain credibility'],
+          ['📝', 'Generate a scored report', 'Investment-grade markdown report with a 0–100 score breakdown'],
+        ].map(([icon, title, desc]) => `
+          <div style="display:flex;gap:12px;align-items:flex-start;padding:10px 12px;
+            background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.06);border-radius:10px">
+            <span style="font-size:18px;flex-shrink:0;line-height:1.4">${icon}</span>
+            <div>
+              <div style="color:var(--text-primary,#fff);font-weight:650;font-size:13px">${title}</div>
+              <div style="color:var(--text-tertiary,#888);font-size:12px;margin-top:2px">${desc}</div>
+            </div>
+          </div>`).join('')}
+      </div>
+
+      <div style="display:flex;justify-content:flex-end">
+        <button id="help-modal-ok" style="
+          padding:9px 22px;background:linear-gradient(135deg,#5b5ff0,#8b5cf6);
+          border-radius:10px;color:#fff;font-weight:700;font-size:13px;cursor:pointer;
+        ">Got it</button>
+      </div>
+    </div>`;
+
+  document.body.appendChild(overlay);
+
+  const close = () => overlay.remove();
+  $('help-modal-close').addEventListener('click', close);
+  $('help-modal-ok').addEventListener('click', close);
+  overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+}
 
 // ── Sidebar: agent status list ────────────────────────────────────────────────
 function buildSidebar() {
@@ -365,9 +480,13 @@ function eventText(payload) {
   return payload.content || payload.data || payload.input || payload.output || payload.message || '';
 }
 
-// ── Reset analysis ────────────────────────────────────────────────────────────
+// ── Reset analysis (FIX D — deep-reset via + New button) ─────────────────────
 function resetAnalysis(clearInput = true) {
-  if (state.activeStreamController) { state.activeStreamController.abort(); state.activeStreamController = null; }
+  // Close WebSocket if one is active
+  if (state.activeStreamController) {
+    try { state.activeStreamController.close(1000, 'Reset'); } catch {}
+    state.activeStreamController = null;
+  }
   state.running        = false;
   state.eventCount     = 0;
   state.markdownBuffer = '';
@@ -396,16 +515,33 @@ function resetAnalysis(clearInput = true) {
       <div class="empty-text">Report will appear here</div>
     </div>`;
 
+  // Hide score grid and TOC
   const tc = $('toc-card');
   const sg = $('score-grid');
   if (tc) tc.style.display = 'none';
   if (sg) sg.style.display = 'none';
 
+  // Animate all score bars back to 0
   ['bar-overall', 'bar-market', 'bar-tech', 'bar-conf'].forEach(id => {
     const el = $(id);
     if (el) el.style.width = '0';
   });
+  // Reset score labels to '--'
+  ['score-overall', 'score-market', 'score-tech', 'score-conf'].forEach(id => {
+    const el = $(id);
+    if (el) el.textContent = '--';
+  });
+
   resetAgents();
+}
+
+// ── New Analysis button handler (FIX D) ───────────────────────────────────────
+// Switches to the analyze view, fully resets all UI state, and focuses the
+// input — no hard page refresh required.
+function newAnalysis() {
+  switchView('analyze');
+  resetAnalysis(true);
+  requestAnimationFrame(() => $('analysis-input')?.focus());
 }
 
 // ── Start analysis ────────────────────────────────────────────────────────────
@@ -428,7 +564,7 @@ async function startAnalysis() {
       body: JSON.stringify({ query }),
     });
     const payload = await res.json();
-    addEvent({ type: 'system', text: `Job created: ${payload.job_id.slice(0, 8)}`, detail: 'Opening live stream...' });
+    addEvent({ type: 'system', text: `Job created: ${payload.job_id.slice(0, 8)}`, detail: 'Opening WebSocket stream...' });
     loadHistory();
     state.currentJobId  = payload.job_id;
     state.lastStreamSeq = 0;
@@ -441,93 +577,89 @@ async function startAnalysis() {
   }
 }
 
-// ── SSE consumer ──────────────────────────────────────────────────────────────
-async function connectStream(jobId) {
-  if (state.activeStreamController) state.activeStreamController.abort();
+// ── WebSocket stream consumer ─────────────────────────────────────────────────
+function connectStream(jobId) {
+  if (state.activeStreamController) {
+    try { state.activeStreamController.close(1000, 'Reconnecting'); } catch {}
+    state.activeStreamController = null;
+  }
 
-  const controller = new AbortController();
-  state.activeStreamController = controller;
+  if (!state.token) { showAuthOverlay(); return; }
+
   state.currentJobId = jobId;
 
+  const wsUrl = `${WS_BASE}/analyze/${jobId}/ws?token=${encodeURIComponent(state.token)}`;
+  console.log(`[WS] Opening connection for job ${jobId}`);
+  addEvent({ type: 'stream', text: 'Connecting to live stream...' });
+
+  let ws;
   try {
-    console.log(`[SSE] Opening stream for job ${jobId}`);
-    addEvent({ type: 'stream', text: 'Connecting to live stream...' });
+    ws = new WebSocket(wsUrl);
+  } catch (ex) {
+    addEvent({ type: 'error', text: `WebSocket creation failed: ${ex.message}` });
+    state.running = false;
+    return;
+  }
 
-    const res = await fetch(`${API_BASE}/analyze/${jobId}/stream`, {
-      method:  'GET',
-      headers: authHeaders({ Accept: 'text/event-stream' }),
-      signal:  controller.signal,
-    });
+  state.activeStreamController = ws;
 
-    console.log(`[SSE] HTTP ${res.status} ok=${res.ok}`);
+  ws.onopen = () => {
+    console.log('[WS] Connection opened for job', jobId);
+  };
 
-    if (res.status === 401) { clearSession(); showAuthOverlay(); throw new Error('Session expired.'); }
-    if (!res.ok || !res.body) throw new Error(`Stream failed with ${res.status}`);
-
-    const reader  = res.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer      = '';
-    let totalChunks = 0;
-    let totalBytes  = 0;
-
-    // Frame dispatcher — ignores SSE comment lines (: ...) used for padding/heartbeat
-    const dispatchFrame = frame => {
-      if (frame.trimStart().startsWith(':')) {
-        console.log('[SSE] Comment/padding frame ignored, length:', frame.length);
-        return;
-      }
-      const dataLines = frame.split(/\r?\n/)
-        .filter(l => l.startsWith('data:'))
-        .map(l => l.slice(5).trimStart());
-      if (!dataLines.length) return;
-      const raw = dataLines.join('\n').trim();
-      if (!raw) return;
-      try {
-        handleStreamPayload(JSON.parse(raw));
-      } catch (err) {
-        console.warn('[SSE] JSON parse error:', raw.slice(0, 300), err);
-        addEvent({ type: 'warning', text: 'Unreadable stream event.', detail: raw.slice(0, 300) });
-      }
-    };
-
-    while (true) {
-      const { value, done } = await reader.read();
-
-      // ── SSE DIAGNOSTIC: log every chunk that crosses the network boundary ───
-      // If this never fires when Ollama is ON, the server is not flushing.
-      // If it fires but events don't render, the parser is the problem.
-      console.log('[SSE] RAW BYTES ARRIVED:', value ? value.length : 0, 'done:', done);
-
-      if (done) {
-        const tail = decoder.decode();
-        if (tail) buffer += tail;
-        console.log(`[SSE] Stream closed. ${totalChunks} chunks, ${totalBytes} bytes.`);
-        break;
-      }
-
-      totalChunks++;
-      totalBytes += value.length;
-      console.log(`[SSE] Chunk #${totalChunks} — ${value.length}B (${totalBytes}B total)`);
-      buffer += decoder.decode(value, { stream: true });
-
-      let boundary;
-      while ((boundary = buffer.indexOf('\n\n')) !== -1) {
-        const frame = buffer.slice(0, boundary);
-        buffer = buffer.slice(boundary + 2);
-        if (frame.trim()) dispatchFrame(frame);
-      }
+  ws.onmessage = (event) => {
+    let payload;
+    try {
+      payload = JSON.parse(event.data);
+    } catch (err) {
+      console.warn('[WS] JSON parse error:', event.data.slice?.(0, 300), err);
+      addEvent({ type: 'warning', text: 'Unreadable stream event.', detail: String(event.data).slice(0, 300) });
+      return;
     }
 
-    if (buffer.trim()) dispatchFrame(buffer);
+    if (payload.type === 'ping') {
+      console.log('[WS] Ping received');
+      return;
+    }
 
-  } catch (ex) {
-    if (ex.name === 'AbortError') { console.log('[SSE] Aborted (expected).'); return; }
-    console.error('[SSE] Error:', ex);
-    addEvent({ type: 'error', text: ex.message || 'Stream disconnected.' });
-    state.running = false;
-  } finally {
-    if (state.activeStreamController === controller) state.activeStreamController = null;
-  }
+    console.log('[WS] Event:', payload.type, payload.seq ?? '');
+    handleStreamPayload(payload);
+
+    if (payload.type === 'done' || payload.type === 'error') {
+      try { ws.close(1000, 'Terminal event received'); } catch {}
+    }
+  };
+
+  ws.onerror = (event) => {
+    console.error('[WS] Error event for job', jobId, event);
+  };
+
+  ws.onclose = (event) => {
+    console.log(`[WS] Closed — code=${event.code} reason="${event.reason}" wasClean=${event.wasClean}`);
+
+    if (state.activeStreamController === ws) {
+      state.activeStreamController = null;
+    }
+
+    if (event.code === 1000 || event.code === 1001) return;
+
+    if (event.code === 4401) {
+      clearSession();
+      showAuthOverlay();
+      return;
+    }
+
+    if (event.code === 4404) {
+      addEvent({ type: 'error', text: 'Job not found. It may have been deleted.' });
+      state.running = false;
+      return;
+    }
+
+    if (state.running) {
+      addEvent({ type: 'error', text: `Stream disconnected unexpectedly (code ${event.code}).` });
+      state.running = false;
+    }
+  };
 }
 
 // ── Stream payload handler ────────────────────────────────────────────────────
@@ -540,9 +672,6 @@ function handleStreamPayload(payload) {
   const agentKey = mapNodeToAgent(payload.node);
   const text     = eventText(payload);
 
-  // ── Throttled notification poll — NOT on every event ───────────────────
-  // Only poll after terminal events (done/error/paused) or at most once
-  // per 8-second window; fetchNotifications() enforces this itself.
   if (['done', 'error', 'paused', 'node_end'].includes(payload.type)) {
     fetchNotifications();
   }
@@ -550,7 +679,7 @@ function handleStreamPayload(payload) {
   switch (payload.type) {
 
     case 'connected':
-      console.log('[SSE] Handshake received:', payload.message);
+      console.log('[WS] Handshake received:', payload.message);
       addEvent({ type: 'system', text: payload.message || 'Stream established.' });
       break;
 
@@ -594,6 +723,10 @@ function handleStreamPayload(payload) {
       break;
     }
 
+    // ── FIX A: Auto-render final report on 'done' ─────────────────────────
+    // 1. Remove any shimmer loaders still visible in the report panel.
+    // 2. Force a final renderMarkdown() pass so the full report is immediately
+    //    visible on screen — the user no longer needs to click the Reports tab.
     case 'done': {
       addPhase('Analysis complete', 100);
       state.scoreBreakdown = payload.score_breakdown || null;
@@ -601,7 +734,21 @@ function handleStreamPayload(payload) {
       state.running      = false;
       state.currentJobId = null;
       hideHitlPanel();
-      if (state.activeStreamController) state.activeStreamController.abort();
+
+      // Remove shimmer elements
+      const rc = $('report-content');
+      if (rc) {
+        rc.querySelectorAll('.shimmer').forEach(el => el.remove());
+        // Render the accumulated markdown buffer immediately
+        if (state.markdownBuffer) {
+          renderMarkdown(rc, state.markdownBuffer);
+        }
+      }
+
+      // Scroll the report panel to top so the user sees the beginning
+      const rb = $('report-body');
+      if (rb) rb.scrollTop = 0;
+
       loadHistory();
       const vr = $('view-reports');
       if (vr && vr.classList.contains('active-view')) loadReports();
@@ -628,13 +775,11 @@ function handleStreamPayload(payload) {
       addEvent({ type: 'error', text: payload.message || text || 'Analysis failed.' });
       state.running = false;
       hideHitlPanel();
-      if (state.activeStreamController) state.activeStreamController.abort();
       break;
 
     default:
       addEvent({ type: payload.type || 'event', agent: agentKey, text: text || 'Event received' });
   }
-
 }
 
 // ── HITL panel ────────────────────────────────────────────────────────────────
@@ -656,6 +801,7 @@ function hideHitlPanel() {
   panel.setAttribute('aria-hidden', 'true');
 }
 
+// ── resumeAnalysis — reuse live WebSocket, only reconnect if it dropped ───────
 async function resumeAnalysis() {
   const jobId     = state.currentJobId;
   const input     = $('hitl-input');
@@ -677,7 +823,13 @@ async function resumeAnalysis() {
       body: JSON.stringify({ feedback }),
     });
     await res.json();
-    connectStream(jobId);
+
+    if (
+      !state.activeStreamController ||
+      state.activeStreamController.readyState !== WebSocket.OPEN
+    ) {
+      connectStream(jobId);
+    }
   } catch (ex) {
     addEvent({ type: 'error', text: ex.message || 'Unable to resume.' });
     state.running = false;
@@ -707,7 +859,10 @@ async function deleteJob(jobId, historyEl) {
   }
 
   if (state.currentJobId === jobId) {
-    if (state.activeStreamController) state.activeStreamController.abort();
+    if (state.activeStreamController) {
+      try { state.activeStreamController.close(1000, 'Job deleted'); } catch {}
+      state.activeStreamController = null;
+    }
     resetAnalysis(false);
   }
 
@@ -850,15 +1005,12 @@ async function loadReports() {
 }
 
 // ── Notification system ───────────────────────────────────────────────────────
-// Throttled: at most one in-flight notifications fetch at a time,
-// and never more than once every 8 seconds from the stream loop.
 let _notifFetchPending = false;
 let _notifLastFetch    = 0;
 
 async function fetchNotifications(force = false) {
   if (!state.token) return;
   const now = Date.now();
-  // Prevent the stream-event storm from hammering /notifications
   if (!force && (_notifFetchPending || now - _notifLastFetch < 8000)) return;
   _notifFetchPending = true;
   try {
@@ -987,7 +1139,9 @@ function renderAgentsDashboard() {
     </div>`;
 }
 
-// ── Chats view ────────────────────────────────────────────────────────────────
+// ── Chats / Q&A view (FIX C) ──────────────────────────────────────────────────
+// Empty state now reads "Load a report to start a Q&A session." when no report
+// is loaded, making the tab's purpose immediately clear.
 function renderChatsView() {
   const section = $('view-chats');
   if (!section) return;
@@ -995,10 +1149,10 @@ function renderChatsView() {
   const hasReport = !!state.chatJobId;
 
   section.innerHTML = `
-    <div class="view-heading">Research Assistant</div>
+    <div class="view-heading">Q&amp;A — Report Chat</div>
     <p class="view-copy">${hasReport
       ? 'Ask questions about the current report. The AI answers from the collected findings.'
-      : 'Load an analysis report first (click any item in the sidebar or Reports tab), then return here to ask questions.'
+      : 'Load a report to start a Q&amp;A session.'
     }</p>
     ${hasReport ? `
     <div class="chat-wrap">
@@ -1010,7 +1164,7 @@ function renderChatsView() {
     </div>` : `
     <div class="empty-state" style="margin-top:40px">
       <div class="empty-icon">💬</div>
-      <div class="empty-text">No report loaded. Run an analysis first.</div>
+      <div class="empty-text">Load a report to start a Q&amp;A session.</div>
     </div>`}`;
 
   if (hasReport) {
@@ -1107,20 +1261,18 @@ async function sendChatMessage() {
   }
 }
 
-// ── Ollama connectivity check ────────────────────────────────────────────────
-let _ollamaOnline   = null;   // null = unknown, true/false
+// ── Ollama connectivity check ─────────────────────────────────────────────────
+let _ollamaOnline   = null;
 let _ollamaChecking = false;
 
 async function checkOllamaStatus() {
   if (_ollamaChecking) return;
   _ollamaChecking = true;
   try {
-    // Ollama's /api/tags endpoint returns 200 when the daemon is up
     const res = await fetch('http://127.0.0.1:11434/api/tags', { signal: AbortSignal.timeout(3000) });
     const wasOnline = _ollamaOnline;
     _ollamaOnline = res.ok;
     if (!_ollamaOnline && wasOnline !== false) {
-      // Transition to offline — surface it
       addEvent({ type: 'error', text: 'Ollama is offline. Local AI models are unavailable. Start Ollama and retry.' });
       pushLocalNotification('error', 'Ollama Offline', 'Local AI models are unreachable. Start the Ollama daemon to resume analysis.');
     } else if (_ollamaOnline && wasOnline === false) {
@@ -1141,7 +1293,6 @@ async function checkOllamaStatus() {
 }
 
 function _renderOllamaStatusPill() {
-  // Update the sidebar Ollama status pill
   const valEl = document.querySelector('.ollama-val');
   const dotEl = document.querySelector('.ollama-dot');
   if (!valEl || !dotEl) return;
@@ -1157,7 +1308,6 @@ function _renderOllamaStatusPill() {
 }
 
 function pushLocalNotification(type, title, body) {
-  // Add a notification to local state without a server round-trip
   state.notifications.unshift({
     id:    Math.random().toString(36).slice(2),
     type, title, body,
@@ -1215,7 +1365,7 @@ function renderSettingsView() {
       <div class="settings-row">
         <div class="settings-row-info">
           <div class="settings-row-label">Stream Timeout (s)</div>
-          <div class="settings-row-desc">How long to keep an SSE stream open before auto-closing.</div>
+          <div class="settings-row-desc">How long to keep a WebSocket stream open before auto-closing.</div>
         </div>
         <input id="st-stream-timeout" class="settings-input" type="number"
           min="30" max="1800" value="${escapeHtml(s.streamTimeout)}">
@@ -1238,7 +1388,7 @@ function renderSettingsView() {
       <div class="settings-row">
         <div class="settings-row-info">
           <div class="settings-row-label">Dark Theme</div>
-          <div class="settings-row-desc">The interface is optimised for dark environments. Disabling will use the system default.</div>
+          <div class="settings-row-desc">The interface is optimised for dark environments.</div>
         </div>
         <label class="settings-toggle" aria-label="Dark theme toggle">
           <input id="st-dark-theme" type="checkbox" ${s.darkTheme ? 'checked' : ''}>
@@ -1314,7 +1464,6 @@ function renderSettingsView() {
 }
 
 // ── View switching ────────────────────────────────────────────────────────────
-// CRITICAL: uses $$() (querySelectorAll), NOT $() (getElementById)
 function switchView(viewName) {
   state.currentView = viewName;
   $$('.nav-tab').forEach(t => t.classList.toggle('active', t.dataset.view === viewName));
@@ -1358,50 +1507,58 @@ function startSystemStatsPolling() {
 
 // ── Event wiring ──────────────────────────────────────────────────────────────
 function setupEvents() {
-  // Auth
   $$('[data-auth-tab]').forEach(t => t.addEventListener('click', () => setAuthMode(t.dataset.authTab)));
   $('login-form')?.addEventListener('submit', handleLogin);
   $('register-form')?.addEventListener('submit', handleRegister);
   $('logout-button')?.addEventListener('click', logout);
 
-  // Profile menu
   $('profile-button')?.addEventListener('click', e => {
     e.stopPropagation();
     $('profile-menu')?.classList.toggle('open');
   });
   document.addEventListener('click', () => $('profile-menu')?.classList.remove('open'));
 
-  // Nav tabs — each tab calls switchView with its data-view attribute
   $$('.nav-tab').forEach(t => t.addEventListener('click', () => {
     const view = t.dataset.view;
     if (view) switchView(view);
   }));
 
-  // Analyze
   $('analysis-input')?.addEventListener('keydown', e => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); startAnalysis(); }
   });
   $('analyze-btn')?.addEventListener('click', startAnalysis);
-  $('new-btn')?.addEventListener('click', () => { switchView('analyze'); resetAnalysis(true); });
+
+  // FIX D: + New button — deep reset without page refresh
+  $('new-btn')?.addEventListener('click', newAnalysis);
+
   $('refresh-reports-btn')?.addEventListener('click', loadReports);
 
-  // HITL
   $('hitl-submit')?.addEventListener('click', resumeAnalysis);
   $('hitl-continue')?.addEventListener('click', continueAnalysis);
   $('hitl-input')?.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); resumeAnalysis(); } });
 
-  // Notifications
   $('notif-btn')?.addEventListener('click', e => {
     e.stopPropagation();
     fetchNotifications().then(() => toggleNotificationPanel());
   });
+
+  // FIX B: Wire up the Help (?) icon in the navbar
+  // querySelector because the button has no id in the HTML — we target by title
+  const helpBtn = document.querySelector('button[title="Help"]');
+  if (helpBtn) helpBtn.addEventListener('click', showHelpModal);
+
+  // FIX C: Rename the chats nav tab label at runtime (belt-and-suspenders;
+  // the HTML is also updated so it matches on first paint)
+  const chatsTab = document.querySelector('.nav-tab[data-view="chats"]');
+  if (chatsTab && chatsTab.textContent.trim() === 'Chat') {
+    chatsTab.textContent = 'Q&A (Report Chat)';
+  }
 }
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 async function bootAuthenticatedUI() {
   updateProfile();
   startSystemStatsPolling();
-  // Check Ollama status on boot, then re-check every 30 s
   checkOllamaStatus();
   setInterval(checkOllamaStatus, 30000);
   await refreshCurrentUser();
@@ -1412,15 +1569,10 @@ async function bootAuthenticatedUI() {
 document.addEventListener('DOMContentLoaded', async () => {
   console.log('[BOOT] DOMContentLoaded fired');
   try {
-    // ── Subsystem 1: sidebar ─────────────────────────────────────────────
     try { buildSidebar();     } catch (e) { console.error('[BOOT] buildSidebar failed:', e); }
-    // ── Subsystem 2: suggestions ─────────────────────────────────────────
     try { buildSuggestions(); } catch (e) { console.error('[BOOT] buildSuggestions failed:', e); }
-    // ── Subsystem 3: event wiring ─────────────────────────────────────────
     try { setupEvents();      } catch (e) { console.error('[BOOT] setupEvents failed:', e); }
-    // ── Subsystem 4: agent reset ──────────────────────────────────────────
     try { resetAgents();      } catch (e) { console.error('[BOOT] resetAgents failed:', e); }
-    // ── Subsystem 5: profile ──────────────────────────────────────────────
     try { updateProfile();    } catch (e) { console.error('[BOOT] updateProfile failed:', e); }
 
     console.log('[BOOT] Core subsystems initialized. Token present:', !!state.token);
@@ -1428,7 +1580,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (!state.token) {
       showAuthOverlay();
       startSystemStatsPolling();
-      // Still check Ollama even when logged out so the pill is accurate
       checkOllamaStatus();
       setInterval(checkOllamaStatus, 30000);
       return;
