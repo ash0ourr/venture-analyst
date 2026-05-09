@@ -1,0 +1,406 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VentureAnalyst - Multi-Agent AI Platform</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<link rel="stylesheet" href="styles.css">
+<style>
+  .auth-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background:
+        radial-gradient(720px 360px at 50% 0%, rgba(99,102,241,0.24), transparent 65%),
+        rgba(4,4,10,0.92);
+      /* Add this line right above backdrop-filter */
+      -webkit-backdrop-filter: blur(18px) saturate(140%);
+      backdrop-filter: blur(18px) saturate(140%);
+}
+  .auth-overlay.visible { display: flex; }
+  .auth-card {
+    width: min(420px, 100%);
+    background: linear-gradient(180deg, rgba(22,22,52,0.98), rgba(10,10,24,0.98));
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 16px;
+    box-shadow: 0 24px 80px rgba(0,0,0,0.7), 0 0 0 1px rgba(99,102,241,0.12) inset;
+    padding: 24px;
+  }
+  .auth-brand { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+  .auth-title { font-family: var(--font-display); font-size: 24px; font-weight: 800; letter-spacing: 0; }
+  .auth-subtitle { color: var(--text-tertiary); font-size: 12.5px; margin-top: 2px; }
+  .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 4px; background: var(--bg-base); border: 1px solid var(--border-subtle); border-radius: 10px; margin-bottom: 18px; }
+  .auth-tab { padding: 8px 12px; border-radius: 8px; color: var(--text-tertiary); cursor: pointer; font-weight: 600; }
+  .auth-tab.active { background: var(--bg-elevated); color: var(--text-primary); }
+  .auth-form { display: none; flex-direction: column; gap: 12px; }
+  .auth-form.active { display: flex; }
+  .auth-field { display: flex; flex-direction: column; gap: 6px; }
+  .auth-field label { color: var(--text-quaternary); font-size: 10px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; }
+  .auth-field input {
+    width: 100%;
+    color: var(--text-primary);
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    padding: 11px 12px;
+  }
+  .auth-field input:focus { border-color: rgba(99,102,241,0.58); box-shadow: var(--glow-focus); }
+  .auth-submit {
+    margin-top: 4px;
+    padding: 11px 14px;
+    background: linear-gradient(135deg,#5b5ff0,#8b5cf6);
+    border-radius: 10px;
+    color: #fff;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .auth-error { min-height: 18px; color: #fca5a5; font-size: 12px; }
+  .profile-wrap { position: relative; }
+  .profile-menu {
+    position: absolute;
+    top: 36px;
+    right: 0;
+    min-width: 180px;
+    display: none;
+    padding: 8px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-default);
+    border-radius: 10px;
+    box-shadow: var(--shadow-lg);
+    z-index: 300;
+  }
+  .profile-menu.open { display: block; }
+  .profile-name { padding: 8px 9px 9px; color: var(--text-secondary); font-size: 12px; border-bottom: 1px solid var(--border-faint); margin-bottom: 6px; }
+  .profile-menu button { width: 100%; text-align: left; padding: 8px 9px; border-radius: 8px; color: #fca5a5; cursor: pointer; }
+  .profile-menu button:hover { background: rgba(239,68,68,0.1); }
+  .app-view { display: none; min-height: 100%; overflow-y: auto; }
+  .app-view.active-view { display: flex; flex-direction: column; }
+  #workspace.workspace-wide { grid-template-columns: var(--sidebar-w) 1fr; }
+  .utility-view { padding: 32px 40px; gap: 18px; }
+  .view-heading { font-family: var(--font-display); font-size: 26px; font-weight: 800; letter-spacing: 0; }
+  .view-copy { max-width: 680px; color: var(--text-tertiary); line-height: 1.7; }
+  .reports-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 16px; }
+  .reports-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 12px; }
+  .job-card {
+    background: var(--bg-raised);
+    border: 1px solid var(--border-default);
+    border-radius: 8px;
+    padding: 14px;
+    cursor: pointer;
+    transition: border-color var(--dur-base), transform var(--dur-base), background var(--dur-base);
+  }
+  .job-card:hover { border-color: var(--border-emphasis); background: var(--bg-elevated); transform: translateY(-1px); }
+  .job-card-title { color: var(--text-primary); font-weight: 650; line-height: 1.45; margin-bottom: 10px; }
+  .job-card-meta { display: flex; justify-content: space-between; gap: 10px; color: var(--text-quaternary); font-family: var(--font-mono); font-size: 10px; }
+  .status-badge { padding: 2px 7px; border-radius: 999px; background: rgba(99,102,241,0.14); color: #a5b4fc; }
+  .status-badge.done { background: rgba(16,185,129,0.12); color: #34d399; }
+  .status-badge.error { background: rgba(239,68,68,0.12); color: #fca5a5; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<div id="auth-overlay" class="auth-overlay" aria-modal="true" role="dialog">
+  <div class="auth-card">
+    <div class="auth-brand">
+      <div class="nav-logo-mark">VA</div>
+      <div>
+        <div class="auth-title">VentureAnalyst</div>
+        <div class="auth-subtitle">Secure access to your autonomous diligence workspace.</div>
+      </div>
+    </div>
+    <div class="auth-tabs">
+      <button class="auth-tab active" data-auth-tab="login">Log In</button>
+      <button class="auth-tab" data-auth-tab="register">Sign Up</button>
+    </div>
+    <form id="login-form" class="auth-form active">
+      <div class="auth-field">
+        <label for="login-email">Email</label>
+        <input id="login-email" type="email" autocomplete="email" required>
+      </div>
+      <div class="auth-field">
+        <label for="login-password">Password</label>
+        <input id="login-password" type="password" autocomplete="current-password" required>
+      </div>
+      <div id="login-error" class="auth-error"></div>
+      <button class="auth-submit" type="submit">Log In</button>
+    </form>
+    <form id="register-form" class="auth-form">
+      <div class="auth-field">
+        <label for="register-username">Username</label>
+        <input id="register-username" type="text" autocomplete="username" required>
+      </div>
+      <div class="auth-field">
+        <label for="register-email">Email</label>
+        <input id="register-email" type="email" autocomplete="email" required>
+      </div>
+      <div class="auth-field">
+        <label for="register-password">Password</label>
+        <input id="register-password" type="password" autocomplete="new-password" minlength="6" required>
+      </div>
+      <div id="register-error" class="auth-error"></div>
+      <button class="auth-submit" type="submit">Create Account</button>
+    </form>
+  </div>
+</div>
+
+<div id="app">
+  <nav id="navbar">
+    <div class="navbar-section">
+      <div class="nav-logo">
+        <div class="nav-logo-mark">VA</div>
+        VentureAnalyst
+      </div>
+      <div class="nav-divider"></div>
+      <nav class="nav-tabs">
+      <div class="nav-tab active" data-view="analyze">Analyze</div>
+      <div class="nav-tab" data-view="reports">Reports</div>
+      <div class="nav-tab" data-view="agents">Agents</div>
+      <div class="nav-tab" data-view="chats">Chat</div>
+        <div class="nav-tab" data-view="settings">Settings</div>
+      </nav>
+    </div>
+
+    <div class="navbar-section">
+      <div class="status-pill">
+        <div class="status-dot"></div>
+        Local AI Online
+      </div>
+      <div class="nav-divider"></div>
+      <div class="model-badge">DeepSeek-R1:8B</div>
+      <div class="model-badge">Llama 3.1</div>
+      <div class="nav-divider"></div>
+      <button class="icon-btn" id="notif-btn" title="Notifications" aria-label="Notifications">
+        <svg viewBox="0 0 16 16"><path d="M8 2a5 5 0 0 0-5 5v2.5L1.5 11h13L13 9.5V7a5 5 0 0 0-5-5Z"/><path d="M6.5 13a1.5 1.5 0 0 0 3 0"/></svg>
+      </button>
+      <button class="icon-btn" title="Help">
+        <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M6 6.2a2 2 0 1 1 2.5 1.9C8 8.5 8 9.5 8 10"/><circle cx="8" cy="12" r=".6" fill="currentColor" stroke-width="0"/></svg>
+      </button>
+      <div class="profile-wrap">
+        <button class="avatar" id="profile-button" title="Profile">--</button>
+        <div class="profile-menu" id="profile-menu">
+          <div class="profile-name" id="profile-name">Signed in</div>
+          <button id="logout-button" type="button">Log Out</button>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <div id="workspace">
+    <aside id="sidebar">
+      <div class="sidebar-top">
+        <button class="new-btn" id="new-btn">
+          <div class="new-btn-icon">+</div>
+          New Analysis
+        </button>
+      </div>
+
+      <div class="sidebar-scroll">
+        <div class="section-label">Recent</div>
+        <div id="history-list"></div>
+
+        <div class="section-label" style="margin-top:8px">Agent Status</div>
+        <div id="agent-list"></div>
+      </div>
+
+      <div class="sidebar-bottom">
+        <div class="ollama-row">
+          <div class="ollama-label">Ollama</div>
+          <div class="ollama-val"><div class="ollama-dot"></div>Online</div>
+        </div>
+        <div class="metric-item" data-metric="cpu">
+          <div class="metric-header">
+            <div class="metric-label">CPU</div>
+            <div class="metric-val" id="cpu-metric-val">--%</div>
+          </div>
+          <div class="metric-track">
+            <div class="metric-fill" id="cpu-metric-fill" style="width:0%;background:var(--agent-manager)"></div>
+          </div>
+        </div>
+        <div class="metric-item" data-metric="ram">
+          <div class="metric-header">
+            <div class="metric-label">RAM</div>
+            <div class="metric-val" id="ram-metric-val">-- GB</div>
+          </div>
+          <div class="metric-track">
+            <div class="metric-fill" id="ram-metric-fill" style="width:0%;background:var(--agent-synthesizer)"></div>
+          </div>
+        </div>
+        <div class="metric-item" data-metric="vram">
+          <div class="metric-header">
+            <div class="metric-label">VRAM</div>
+            <div class="metric-val" id="vram-metric-val">-- GB</div>
+          </div>
+          <div class="metric-track">
+            <div class="metric-fill" id="vram-metric-fill" style="width:0%;background:var(--agent-auditor)"></div>
+          </div>
+        </div>
+      </div>
+    </aside>
+
+    <main id="main">
+      <section id="view-analyze" class="app-view active-view">
+        <section id="hero">
+          <div class="eyebrow">
+            <div class="eyebrow-line"></div>
+            Multi-Agent Intelligence
+            <div class="eyebrow-line"></div>
+          </div>
+          <h1 class="headline">Venture Analysis<br>At Machine Speed</h1>
+          <p class="subheadline">
+            Orchestrate autonomous AI agents for deep due diligence,
+            market research, and investment analysis in minutes.
+          </p>
+
+          <div class="input-wrap">
+            <div class="input-inner">
+              <div class="input-icon-wrap">
+                <svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5"/><path d="M5.5 8h5M8 5.5v5"/></svg>
+              </div>
+              <textarea
+                id="analysis-input"
+                placeholder="Analyze OpenAI's competitive moat and Series D valuation..."
+                rows="2"
+              ></textarea>
+            </div>
+            <div class="input-footer">
+          <div class="hints">
+            <div class="hint"><span class="kbd">Ctrl</span><span class="kbd">Enter</span>&nbsp;Analyze</div>
+                <div class="hint" style="color:var(--border-emphasis)">/</div>
+                <div class="hint">5 agents active</div>
+              </div>
+              <button class="analyze-btn" id="analyze-btn">
+                Analyze
+                <span class="btn-chevron">-&gt;</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="suggestions" id="suggestions"></div>
+        </section>
+
+        <div id="orch-wrap">
+          <div class="orch-header">
+            <div class="orch-title">
+              <div class="orch-title-node"></div>
+              Orchestration Feed
+              <div class="orch-title-node"></div>
+            </div>
+            <div id="event-count">0 events</div>
+          </div>
+          <div id="event-feed">
+            <div class="empty-state">
+              <div class="empty-icon">+</div>
+              <div class="empty-text">Enter a query above to begin orchestration</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section id="view-reports" class="app-view utility-view">
+        <div class="reports-toolbar">
+          <div>
+            <div class="view-heading">Reports</div>
+            <p class="view-copy">Your saved diligence runs, newest first.</p>
+          </div>
+          <button class="analyze-btn" id="refresh-reports-btn">Refresh</button>
+        </div>
+        <div id="reports-grid" class="reports-grid"></div>
+      </section>
+
+      <section id="view-agents" class="app-view utility-view">
+        <div class="view-heading">Agents</div>
+        <p class="view-copy">Live agent state is reflected in the sidebar while analyses run. Phase 4 controls will extend this view with intervention policy, checkpoints, and approval history.</p>
+      </section>
+
+      <section id="view-chats" class="app-view utility-view">
+        <div class="view-heading">Research Assistant</div>
+        <p class="view-copy">Load a report then ask questions about it.</p>
+      </section>
+
+      <section id="view-settings" class="app-view utility-view">
+        <div class="view-heading">Settings</div>
+        <div class="settings-body" id="settings-body"></div>
+      </section>
+    </main>
+
+    <aside id="report-panel">
+      <div class="report-nav">
+        <div class="report-nav-title">Analysis Report</div>
+        <div class="report-actions">
+          <button class="icon-btn" title="Export PDF">
+            <svg viewBox="0 0 16 16"><path d="M8 2v8M5 7l3 3 3-3M3 12h10"/></svg>
+          </button>
+          <button class="icon-btn" title="Share">
+            <svg viewBox="0 0 16 16"><circle cx="12" cy="4" r="1.5"/><circle cx="12" cy="12" r="1.5"/><circle cx="4" cy="8" r="1.5"/><path d="M10.5 4.75L5.5 7.25M10.5 11.25L5.5 8.75"/></svg>
+          </button>
+          <button class="icon-btn" title="Copy">
+            <svg viewBox="0 0 16 16"><rect x="5" y="5" width="9" height="9" rx="1.5"/><path d="M3 11V3h8"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="report-body">
+        <div class="toc-card" id="toc-card" style="display:none">
+          <div class="toc-label">Contents</div>
+          <div class="toc-link active">Executive Summary</div>
+          <div class="toc-link">Market Analysis</div>
+          <div class="toc-link">Technical Audit</div>
+          <div class="toc-link">Investment Thesis</div>
+          <div class="toc-link">Risk Factors</div>
+        </div>
+
+        <div class="score-grid" id="score-grid" style="display:none">
+          <div class="score-card">
+            <div class="score-lbl">Overall</div>
+            <div class="score-val" id="score-overall" style="color:#6366f1">--</div>
+            <div class="score-track"><div class="score-bar" id="bar-overall" style="background:#6366f1"></div></div>
+          </div>
+          <div class="score-card">
+            <div class="score-lbl">Market</div>
+            <div class="score-val" id="score-market" style="color:#10b981">--</div>
+            <div class="score-track"><div class="score-bar" id="bar-market" style="background:#10b981"></div></div>
+          </div>
+          <div class="score-card">
+            <div class="score-lbl">Technical</div>
+            <div class="score-val" id="score-tech" style="color:#f59e0b">--</div>
+            <div class="score-track"><div class="score-bar" id="bar-tech" style="background:#f59e0b"></div></div>
+          </div>
+          <div class="score-card">
+            <div class="score-lbl">Confidence</div>
+            <div class="score-val" id="score-conf" style="color:#a78bfa">--</div>
+            <div class="score-track"><div class="score-bar" id="bar-conf" style="background:#a78bfa"></div></div>
+          </div>
+        </div>
+
+        <div class="report-md" id="report-content">
+          <div class="empty-state">
+            <div class="empty-icon" style="font-size:24px">DOC</div>
+            <div class="empty-text">Report will appear here</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<div id="hitl-panel" class="hitl-panel" aria-hidden="true">
+  <div class="hitl-label">Human Review Checkpoint</div>
+  <div class="hitl-copy">Review findings. Provide guidance before final synthesis or click Continue.</div>
+  <div class="hitl-row">
+    <input id="hitl-input" type="text" placeholder="Add guidance before the final report is written...">
+    <button id="hitl-continue" type="button">Continue</button>
+    <button id="hitl-submit" type="button">Send</button>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
